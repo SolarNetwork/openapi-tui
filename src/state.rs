@@ -216,7 +216,7 @@ impl State {
   /// against the URL the document was loaded from; with a file as the input it stays relative.
   pub fn default_server_urls(&self, operation_servers: &Option<Vec<Server>>) -> Vec<String> {
     let mut result = vec![];
-    if let Ok(url) = env::var("OPENAPI_TUI_DEFAULT_SERVER") {
+    if let Ok(url) = env::var(crate::utils::identity().env_var("DEFAULT_SERVER")) {
       result.push(url.trim_end_matches('/').to_string());
     }
 
