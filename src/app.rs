@@ -67,7 +67,7 @@ impl App {
   pub async fn run(&mut self) -> Result<()> {
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<Action>();
     let (request_tx, mut request_rx) = mpsc::unbounded_channel::<Request>();
-    let (response_tx, mut response_rx) = mpsc::unbounded_channel::<(String, Option<Response>)>();
+    let (response_tx, mut response_rx) = mpsc::unbounded_channel::<(String, Result<Response, String>)>();
 
     let mut tui = tui::Tui::new()?;
     tui.enter()?;
@@ -293,14 +293,20 @@ impl App {
             Ok::<Response, reqwest::Error>(Response { status, version, headers, content_length, body })
           }
           .await;
-          tx.send((request.operation_id, result.ok())).ok();
+          tx.send((request.operation_id, result.map_err(|e| error_chain(&e)))).ok();
         });
       }
 
-      while let Ok((operation_id, maybe_response)) = response_rx.try_recv() {
+      while let Ok((operation_id, result)) = response_rx.try_recv() {
         self.state.pending_operations.remove(&operation_id);
-        if let Some(response) = maybe_response {
-          self.state.responses.insert(operation_id, response);
+        match result {
+          Ok(response) => {
+            self.state.responses.insert(operation_id, response);
+          },
+          Err(error) => {
+            log::warn!("request failed: {error}");
+            action_tx.send(Action::TimedStatusLine(format!("request failed: {error}"), 5)).ok();
+          },
         }
         action_tx.send(Action::Update).ok();
       }
@@ -338,5 +344,48 @@ impl App {
     }
     self.footer.draw(frame, vertical_layout[2], &self.state)?;
     Ok(())
+  }
+}
+
+/// An error and its sources, such as "error sending request for url (…): client error (Connect): …".
+fn error_chain(error: &dyn std::error::Error) -> String {
+  let mut message = error.to_string();
+  let mut source = error.source();
+  while let Some(cause) = source {
+    let text = cause.to_string();
+    if !message.contains(&text) {
+      message = format!("{message}: {text}");
+    }
+    source = cause.source();
+  }
+  message
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[derive(Debug)]
+  struct Failure(&'static str, Option<Box<Failure>>);
+
+  impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(self.0)
+    }
+  }
+
+  impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+      self.1.as_deref().map(|cause| cause as &(dyn std::error::Error + 'static))
+    }
+  }
+
+  #[test]
+  fn error_chain_names_each_cause_once() {
+    let error = Failure(
+      "error sending request",
+      Some(Box::new(Failure("connect error", Some(Box::new(Failure("connect error", None)))))),
+    );
+    assert_eq!(error_chain(&error), "error sending request: connect error");
   }
 }

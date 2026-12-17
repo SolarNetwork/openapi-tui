@@ -309,7 +309,7 @@ impl Page for Phone {
         }
         if let Some(action) = self.handle_commands(args) {
           match action {
-            Action::TimedStatusLine(_, _) | Action::Auth | Action::Help | Action::Copy(_) => {
+            Action::TimedStatusLine(_, _) | Action::Auth | Action::Help | Action::Copy(_) | Action::Dial => {
               actions.push(Some(action));
             },
             _ => {
