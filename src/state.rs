@@ -165,29 +165,49 @@ impl State {
     }
   }
 
-  fn default_url(server: &Server) -> String {
-    let mut url = server.url.clone();
-    if let Some(variables) = &server.variables {
-      for (k, v) in variables {
-        url = url.replace(format!("{{{}}}", k).as_str(), &v.default);
-      }
+  /// Every URL a server offers: one for each combination of its variables' `default` and `enum`
+  /// values, the defaults first, up to [`MAX_SERVER_URLS`].
+  fn server_urls(server: &Server) -> Vec<String> {
+    let mut urls = vec![server.url.clone()];
+    for (name, variable) in server.variables.iter().flatten() {
+      let mut values = vec![&variable.default];
+      values.extend(variable.r#enum.iter().flatten().filter(|value| **value != variable.default));
+      let placeholder = format!("{{{name}}}");
+      urls = urls.iter().flat_map(|url| values.iter().map(|value| url.replace(&placeholder, value))).collect();
+      urls.truncate(MAX_SERVER_URLS);
     }
-    url.trim_end_matches('/').to_string()
+    urls
   }
 
-  pub fn default_server_urls(&self, extra_servers: &Option<Vec<Server>>) -> Vec<String> {
+  /// The server URLs to offer for an operation, the first being the default:
+  ///
+  /// 1. `OPENAPI_TUI_DEFAULT_SERVER`, if set;
+  /// 2. the operation's servers (which include its path's), else the document's.
+  ///
+  /// Server variables are expanded by [`State::server_urls`]. A relative server URL is resolved
+  /// against the URL the document was loaded from; with a file as the input it stays relative.
+  pub fn default_server_urls(&self, operation_servers: &Option<Vec<Server>>) -> Vec<String> {
     let mut result = vec![];
     if let Ok(url) = env::var("OPENAPI_TUI_DEFAULT_SERVER") {
       result.push(url.trim_end_matches('/').to_string());
     }
 
-    extra_servers.iter().flatten().for_each(|server| {
-      result.push(State::default_url(server));
-    });
-
-    self.openapi_spec.servers.iter().flatten().for_each(|server| {
-      result.push(State::default_url(server));
-    });
+    let servers = match operation_servers {
+      Some(servers) if !servers.is_empty() => servers,
+      _ => self.openapi_spec.servers.as_deref().unwrap_or_default(),
+    };
+    let base =
+      reqwest::Url::parse(&self.openapi_input_source).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
+    for url in servers.iter().flat_map(State::server_urls) {
+      let url = match (&base, reqwest::Url::parse(&url)) {
+        (Some(base), Err(_)) => base.join(&url).map(|url| url.to_string()).unwrap_or(url),
+        _ => url,
+      };
+      let url = url.trim_end_matches('/').to_string();
+      if !result.contains(&url) {
+        result.push(url);
+      }
+    }
 
     if result.is_empty() {
       result.push("http://localhost".to_string());
@@ -196,8 +216,115 @@ impl State {
   }
 }
 
+/// The most URLs one server's variables can expand to.
+const MAX_SERVER_URLS: usize = 16;
+
 impl OperationItem {
   pub fn has_tag(&self, tag: &String) -> bool {
     self.operation.tags.as_ref().is_some_and(|tags| tags.contains(tag))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn state(spec: &str, source: &str) -> State {
+    let openapi_spec = serde_yaml::from_str::<Openapi>(spec).unwrap();
+    let raw: serde_yaml::Value = serde_yaml::from_str(spec).unwrap();
+    State::build(openapi_spec, &raw, source.to_string())
+  }
+
+  const SPEC: &str = r#"
+openapi: 3.1.0
+info: { title: Test, version: "1" }
+servers:
+  - url: /api/v1/{access}
+    variables:
+      access: { default: sec, enum: [pub, sec] }
+paths:
+  /nodes:
+    get:
+      responses: { "200": { description: OK } }
+  /config:
+    servers:
+      - url: /api/v1/pub
+    get:
+      responses: { "200": { description: OK } }
+  /status:
+    get:
+      servers:
+        - url: https://status.example.com
+      responses: { "200": { description: OK } }
+"#;
+
+  fn servers_of(state: &State, path: &str) -> Vec<String> {
+    let operation = state.openapi_operations.iter().find(|item| item.path == path).unwrap();
+    state.default_server_urls(&operation.operation.servers)
+  }
+
+  #[test]
+  fn relative_servers_resolve_against_the_spec_url() {
+    let state = state(SPEC, "http://localhost:9082/app/api-docs");
+    assert_eq!(servers_of(&state, "/nodes"), ["http://localhost:9082/api/v1/sec", "http://localhost:9082/api/v1/pub"]);
+  }
+
+  #[test]
+  fn relative_servers_stay_relative_for_a_file() {
+    let state = state(SPEC, "examples/test.yaml");
+    assert_eq!(servers_of(&state, "/nodes"), ["/api/v1/sec", "/api/v1/pub"]);
+  }
+
+  #[test]
+  fn path_and_operation_servers_replace_the_document_servers() {
+    let state = state(SPEC, "http://localhost:9082/app/api-docs");
+    assert_eq!(servers_of(&state, "/config"), ["http://localhost:9082/api/v1/pub"]);
+    assert_eq!(servers_of(&state, "/status"), ["https://status.example.com"]);
+  }
+
+  #[test]
+  fn server_variables_expand_defaults_first() {
+    let server: Server = serde_yaml::from_str(
+      r#"
+url: https://{region}.example.com/{version}
+variables:
+  region: { default: eu, enum: [us, eu, ap] }
+  version: { default: v2, enum: [v1, v2] }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+      State::server_urls(&server),
+      [
+        "https://eu.example.com/v2",
+        "https://eu.example.com/v1",
+        "https://us.example.com/v2",
+        "https://us.example.com/v1",
+        "https://ap.example.com/v2",
+        "https://ap.example.com/v1",
+      ]
+    );
+  }
+
+  #[test]
+  fn server_variables_are_capped() {
+    let server: Server = serde_yaml::from_str(
+      r#"
+url: https://{a}.{b}.example.com
+variables:
+  a: { default: a0, enum: [a0, a1, a2, a3, a4, a5] }
+  b: { default: b0, enum: [b0, b1, b2, b3, b4, b5] }
+"#,
+    )
+    .unwrap();
+    let urls = State::server_urls(&server);
+    assert_eq!(urls.len(), MAX_SERVER_URLS);
+    assert_eq!(urls[0], "https://a0.b0.example.com");
+  }
+
+  #[test]
+  fn no_servers_falls_back_to_localhost() {
+    let state = state("openapi: 3.1.0\ninfo: { title: Test, version: \"1\" }\npaths: {}\n", "spec.yaml");
+    assert_eq!(state.default_server_urls(&None), ["http://localhost"]);
   }
 }

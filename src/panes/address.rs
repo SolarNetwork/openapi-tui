@@ -1,13 +1,14 @@
 use std::collections::VecDeque;
 
 use color_eyre::eyre::Result;
+use openapi_31::v31::Server;
 use ratatui::{prelude::*, widgets::*};
 
 use crate::{
   action::Action,
   pages::phone::{RequestBuilder, RequestPane},
   panes::Pane,
-  state::{OperationItemType, State},
+  state::{OperationItem, OperationItemType, State},
   tui::Frame,
 };
 
@@ -16,11 +17,27 @@ pub struct AddressPane {
   focused: bool,
   focused_border_style: Style,
   base_urls: VecDeque<String>,
+  /// The request page's operation servers, whose URLs ↑ and ↓ choose between.
+  servers: Option<Vec<Server>>,
+  /// On the home page, the pane shows the active operation's default server.
+  follows_active_operation: bool,
 }
 
 impl AddressPane {
+  /// The pane for the home page, which follows the active operation.
   pub fn new(focused: bool, focused_border_style: Style) -> Self {
-    Self { focused, focused_border_style, base_urls: VecDeque::new() }
+    Self { focused, focused_border_style, base_urls: VecDeque::new(), servers: None, follows_active_operation: true }
+  }
+
+  /// The pane for an operation's request page.
+  pub fn for_operation(operation_item: &OperationItem, focused: bool, focused_border_style: Style) -> Self {
+    Self {
+      focused,
+      focused_border_style,
+      base_urls: VecDeque::new(),
+      servers: operation_item.operation.servers.clone(),
+      follows_active_operation: false,
+    }
   }
 
   fn border_style(&self) -> Style {
@@ -62,7 +79,7 @@ impl Pane for AddressPane {
   }
 
   fn init(&mut self, state: &State) -> Result<()> {
-    self.base_urls = state.default_server_urls(&None).into();
+    self.base_urls = state.default_server_urls(&self.servers).into();
     Ok(())
   }
 
@@ -96,7 +113,12 @@ impl Pane for AddressPane {
 
   fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, state: &State) -> Result<()> {
     if let Some(operation_item) = state.active_operation() {
-      let base_url = self.base_urls.front().cloned().unwrap_or(String::new());
+      let base_url = if self.follows_active_operation {
+        state.default_server_urls(&operation_item.operation.servers).into_iter().next()
+      } else {
+        self.base_urls.front().cloned()
+      }
+      .unwrap_or_default();
       let title = operation_item.operation.summary.clone().unwrap_or_default();
 
       let inner = area.inner(Margin { horizontal: 1, vertical: 1 });

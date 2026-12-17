@@ -59,7 +59,7 @@ impl Phone {
       request_tx: Some(request_tx),
       config: Config::default(),
       panes: vec![
-        Box::new(AddressPane::new(false, focused_border_style)),
+        Box::new(AddressPane::for_operation(&operation_item, false, focused_border_style)),
         Box::new(ParameterEditor::new(operation_item.clone(), true, focused_border_style)),
         Box::new(BodyEditor::new(operation_item.clone(), false, focused_border_style)),
         Box::new(ResponseViewer::new(operation_item.clone(), false, focused_border_style)),
