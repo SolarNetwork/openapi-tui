@@ -181,11 +181,12 @@ impl State {
 
   /// The server URLs to offer for an operation, the first being the default:
   ///
-  /// 1. `OPENAPI_TUI_DEFAULT_SERVER`, if set;
+  /// 1. the `OPENAPI_TUI_DEFAULT_SERVER` environment variable, if set;
   /// 2. the operation's servers (which include its path's), else the document's.
   ///
-  /// Server variables are expanded by [`State::server_urls`]. A relative server URL is resolved
-  /// against the URL the document was loaded from; with a file as the input it stays relative.
+  /// Each combination of a server's variable values gives a URL, the defaults first. A relative
+  /// server URL is resolved against the URL the document was loaded from; with a file as the
+  /// input it stays relative.
   pub fn default_server_urls(&self, operation_servers: &Option<Vec<Server>>) -> Vec<String> {
     let mut result = vec![];
     if let Ok(url) = env::var("OPENAPI_TUI_DEFAULT_SERVER") {
