@@ -237,6 +237,7 @@ impl Pane for ResponseViewer {
       .and_then(|response| response.content)
       .map(|content| content.keys().cloned().collect::<Vec<_>>())
       .unwrap_or_default();
+    self.content_type_index = default_content_type_index(&self.content_types);
 
     Ok(())
   }
@@ -506,5 +507,24 @@ impl Pane for ResponseViewer {
     );
 
     Ok(())
+  }
+}
+
+/// The response type to show first: JSON if the operation offers it, else the first. The types come
+/// in name order, which would otherwise put types such as `application/cbor` first.
+fn default_content_type_index(content_types: &[String]) -> usize {
+  content_types.iter().position(|content_type| content_type == "application/json").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod default_content_type_tests {
+  use super::*;
+
+  #[test]
+  fn json_is_shown_first() {
+    let types = ["application/cbor", "application/json", "text/csv"].map(String::from);
+    assert_eq!(default_content_type_index(&types), 1);
+    assert_eq!(default_content_type_index(&["text/csv".to_string()]), 0);
+    assert_eq!(default_content_type_index(&[]), 0);
   }
 }

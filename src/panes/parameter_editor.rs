@@ -96,8 +96,7 @@ impl ParameterEditor {
         .flatten()
         .filter_map(|parameter_or_ref| parameter_or_ref.resolve(&state.openapi_spec).ok())
         .for_each(|parameter| {
-          let value =
-            parameter.schema.clone().and_then(|schema| schema.get("default").map(|default| default.to_string()));
+          let value = parameter.schema.as_ref().and_then(|schema| schema.get("default")).map(default_value);
           match parameter.r#in {
             In::Query => &mut query_items,
             In::Header => &mut header_items,
@@ -204,7 +203,8 @@ impl RequestBuilder for ParameterEditor {
         if !query_param.required && value.is_none() {
           return None;
         }
-        Some((name, value.unwrap()))
+        // A required parameter without a value is sent empty, so that the server can say so.
+        Some((name, value.unwrap_or_default()))
       })
       .collect::<Vec<_>>();
 
@@ -447,5 +447,50 @@ impl Pane for ParameterEditor {
     );
 
     Ok(())
+  }
+}
+
+/// A schema `default` as the text to put in the parameter: a string as it is, without JSON quotes,
+/// and anything else as JSON.
+fn default_value(default: &serde_json::Value) -> String {
+  default.as_str().map(String::from).unwrap_or_else(|| default.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn string_defaults_have_no_quotes() {
+    assert_eq!(default_value(&serde_json::json!("P1M")), "P1M");
+    assert_eq!(default_value(&serde_json::json!(10)), "10");
+    assert_eq!(default_value(&serde_json::json!(true)), "true");
+    assert_eq!(default_value(&serde_json::json!(["a", "b"])), r#"["a","b"]"#);
+  }
+
+  #[test]
+  fn a_required_query_parameter_without_a_value_is_sent_empty() {
+    let spec: openapi_31::v31::Openapi = serde_yaml::from_str(
+      r#"
+openapi: 3.1.0
+info: { title: Test, version: "1" }
+paths:
+  /readings:
+    get:
+      parameters:
+        - { name: kind, in: query, required: true, schema: { type: string } }
+        - { name: tolerance, in: query, schema: { type: string, default: P1M } }
+        - { name: max, in: query, schema: { type: integer } }
+      responses: { "200": { description: OK } }
+"#,
+    )
+    .unwrap();
+    let (path, method, operation) = spec.into_operations().next().unwrap();
+    let state = State { openapi_spec: spec, ..State::default() };
+    let operation_item = OperationItem { path, method, operation, r#type: crate::state::OperationItemType::Path };
+    let mut editor = ParameterEditor::new(Arc::new(operation_item), false, Style::default());
+    editor.init(&state).unwrap();
+    let request = editor.reqeust(reqwest::Client::new().get("http://localhost/readings")).build().unwrap();
+    assert_eq!(request.url().query(), Some("kind=&tolerance=P1M"));
   }
 }
