@@ -278,14 +278,14 @@ impl Page for Phone {
               request,
               operation_id: self.operation_item.operation.operation_id.clone().unwrap_or_default(),
             })?,
-            Err(e) => actions.push(Some(Action::TimedStatusLine(format!("request not sent: {e}"), 5))),
+            Err(e) => actions.push(Some(Action::TimedStatusLine(format!("request not sent: {e:#}"), 5))),
           }
         }
       },
       Action::Copy(ref format) => {
         let request = match self.build_request(state) {
           Ok(request) => request,
-          Err(e) => return Ok(Some(Action::TimedStatusLine(format!("request not copied: {e}"), 5))),
+          Err(e) => return Ok(Some(Action::TimedStatusLine(format!("request not copied: {e:#}"), 5))),
         };
         let rendered = match format.as_str() {
           "curl" => exporters::to_curl(&request),
