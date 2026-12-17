@@ -1,13 +1,14 @@
 use std::{
   collections::{BTreeMap, HashMap, HashSet},
   env,
+  sync::Arc,
 };
 
 use color_eyre::eyre::Result;
 use openapi_31::v31::{Openapi, Operation, Server};
 
 use crate::{
-  auth::{self, AuthScheme},
+  auth::{self, AuthProvider, AuthScheme, AuthValues},
   response::Response,
 };
 
@@ -25,7 +26,7 @@ pub struct State {
   pub spinner_frame: usize,
   pub global_headers: Vec<(String, String)>,
   pub auth_schemes: Vec<AuthScheme>,
-  pub auth_values: HashMap<String, String>,
+  pub auth_values: HashMap<String, AuthValues>,
   pub global_security: Option<Vec<BTreeMap<String, Vec<String>>>>,
 }
 
@@ -115,6 +116,14 @@ impl State {
     Ok(state)
   }
 
+  /// A state for tests, from a spec in YAML or JSON.
+  #[cfg(test)]
+  pub(crate) fn from_spec_str(spec: &str, source: &str) -> Self {
+    let openapi_spec = serde_yaml::from_str::<Openapi>(spec).expect("a valid spec");
+    let raw: serde_yaml::Value = serde_yaml::from_str(spec).expect("valid YAML");
+    Self::build(openapi_spec, &raw, source.to_string())
+  }
+
   pub fn effective_security(&self, operation: &Operation) -> Option<Vec<BTreeMap<String, Vec<String>>>> {
     if let Some(per_op) = &operation.security {
       Some(auth::parse_security_requirements_json(per_op))
@@ -125,6 +134,25 @@ impl State {
 
   pub fn auth_scheme(&self, name: &str) -> Option<&AuthScheme> {
     self.auth_schemes.iter().find(|s| s.name == name)
+  }
+
+  /// Whether the named scheme has every value it needs.
+  pub fn auth_is_set(&self, name: &str) -> bool {
+    self.auth_scheme(name).is_some_and(|scheme| scheme.kind.is_set(self.auth_values.get(name)))
+  }
+
+  /// Let `providers` implement the security schemes they handle, starting with their initial
+  /// values. A program that runs openapi-tui calls this before [`crate::app::App::run`].
+  pub fn register_auth_providers(&mut self, providers: &[Arc<dyn AuthProvider>]) {
+    auth::use_providers(&mut self.auth_schemes, providers);
+    for scheme in &self.auth_schemes {
+      if let auth::AuthKind::Provider(provider) = &scheme.kind {
+        let values = provider.0.initial_values();
+        if !values.is_empty() {
+          self.auth_values.insert(scheme.name.clone(), values);
+        }
+      }
+    }
   }
 
   pub fn get_operation(&self, operation_id: Option<String>) -> Option<&OperationItem> {
