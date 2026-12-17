@@ -348,7 +348,7 @@ impl App {
 }
 
 /// An error and its sources, such as "error sending request for url (…): client error (Connect): …".
-fn error_chain(error: &dyn std::error::Error) -> String {
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
   let mut message = error.to_string();
   let mut source = error.source();
   while let Some(cause) = source {

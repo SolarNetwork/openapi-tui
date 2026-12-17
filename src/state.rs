@@ -4,13 +4,18 @@ use std::{
   sync::Arc,
 };
 
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{eyre, Result};
 use openapi_31::v31::{Openapi, Operation, Server};
 
 use crate::{
+  app::error_chain,
   auth::{self, AuthProvider, AuthScheme, AuthValues},
   response::Response,
 };
+
+/// About the longest a parser message in an error may be. A response that is one long string, such
+/// as an error page or an encoded body, would otherwise fill the terminal.
+const MAX_PARSE_MESSAGE_LENGTH: usize = 240;
 
 #[derive(Default)]
 pub struct State {
@@ -88,17 +93,33 @@ impl State {
     }
   }
 
+  /// Parse a spec, or say why the content from `source` is not one.
+  fn parse_spec(content: &str, source: &str) -> Result<(Openapi, serde_yaml::Value)> {
+    let not_a_spec = |e: serde_yaml::Error| {
+      eyre!("{source} is not an OpenAPI spec: {}", shorten(&e.to_string(), MAX_PARSE_MESSAGE_LENGTH))
+    };
+    let openapi_spec = serde_yaml::from_str::<Openapi>(content).map_err(not_a_spec)?;
+    let raw = serde_yaml::from_str(content).map_err(not_a_spec)?;
+    Ok((openapi_spec, raw))
+  }
+
   async fn from_path(openapi_path: String) -> Result<Self> {
-    let content = tokio::fs::read_to_string(&openapi_path).await?;
-    let openapi_spec = serde_yaml::from_str::<Openapi>(content.as_str())?;
-    let raw: serde_yaml::Value = serde_yaml::from_str(content.as_str())?;
+    let content = tokio::fs::read_to_string(&openapi_path)
+      .await
+      .map_err(|e| eyre!("cannot read the OpenAPI spec {openapi_path}: {e}"))?;
+    let (openapi_spec, raw) = Self::parse_spec(&content, &openapi_path)?;
     Ok(Self::build(openapi_spec, &raw, openapi_path))
   }
 
   async fn from_url(openapi_url: reqwest::Url) -> Result<Self> {
-    let resp: String = reqwest::get(openapi_url.clone()).await?.text().await?;
-    let mut openapi_spec = serde_yaml::from_str::<Openapi>(resp.as_str())?;
-    let raw: serde_yaml::Value = serde_yaml::from_str(resp.as_str())?;
+    // an error page is not a spec, so say what the server answered rather than why it does not parse
+    let cannot_fetch = |e: reqwest::Error| eyre!("cannot fetch the OpenAPI spec {openapi_url}: {}", error_chain(&e));
+    let response = reqwest::get(openapi_url.clone()).await.map_err(cannot_fetch)?;
+    if !response.status().is_success() {
+      return Err(eyre!("cannot fetch the OpenAPI spec {openapi_url}: HTTP {}", response.status()));
+    }
+    let resp = response.text().await.map_err(cannot_fetch)?;
+    let (mut openapi_spec, raw) = Self::parse_spec(&resp, openapi_url.as_str())?;
     if openapi_spec.servers.is_none() {
       let origin = openapi_url.origin().ascii_serialization();
       openapi_spec.servers = Some(vec![openapi_31::v31::Server::new(format!("{}/", origin))]);
@@ -254,6 +275,19 @@ impl OperationItem {
   }
 }
 
+/// `message`, cut to about `limit` characters. Its start and its end stay, since a parser names what
+/// it found first, and what it expected and where last.
+fn shorten(message: &str, limit: usize) -> String {
+  let count = message.chars().count();
+  if count <= limit {
+    return message.to_string();
+  }
+  let tail = limit / 3;
+  let head: String = message.chars().take(limit - tail).collect();
+  let end: String = message.chars().skip(count - tail).collect();
+  format!("{head} … {end}")
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -355,5 +389,78 @@ variables:
   fn no_servers_falls_back_to_localhost() {
     let state = state("openapi: 3.1.0\ninfo: { title: Test, version: \"1\" }\npaths: {}\n", "spec.yaml");
     assert_eq!(state.default_server_urls(&None), ["http://localhost"]);
+  }
+}
+
+#[cfg(test)]
+mod spec_loading_tests {
+  use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+  };
+
+  use super::*;
+
+  const SPEC: &str = r#"{"openapi":"3.1.0","info":{"title":"Test","version":"1"},"paths":{}}"#;
+
+  /// The URL of a server that answers one request with `status` and `body`.
+  async fn serve_once(status: &'static str, body: &'static str) -> reqwest::Url {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+      let (mut socket, _) = listener.accept().await.unwrap();
+      let mut request = [0u8; 4096];
+      let _ = socket.read(&mut request).await;
+      let response = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+      );
+      socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    reqwest::Url::parse(&format!("http://{address}/api-docs")).unwrap()
+  }
+
+  #[tokio::test]
+  async fn a_spec_from_a_url_loads() {
+    let url = serve_once("200 OK", SPEC).await;
+    let state = State::from_url(url.clone()).await.unwrap();
+    assert_eq!(state.openapi_input_source, url.as_str());
+    assert_eq!(state.openapi_spec.info.title, "Test");
+  }
+
+  #[tokio::test]
+  async fn an_error_status_is_named() {
+    let url = serve_once("403 Forbidden", r#"{"status":403,"error":"Forbidden"}"#).await;
+    let error = State::from_url(url.clone()).await.err().unwrap();
+    assert_eq!(error.to_string(), format!("cannot fetch the OpenAPI spec {url}: HTTP 403 Forbidden"));
+  }
+
+  #[tokio::test]
+  async fn a_response_that_is_not_a_spec_names_its_source() {
+    let url = serve_once("200 OK", r#"{"success":false}"#).await;
+    let error = State::from_url(url.clone()).await.err().unwrap().to_string();
+    assert!(error.starts_with(&format!("{url} is not an OpenAPI spec: ")), "{error}");
+    assert!(error.contains("missing field `openapi`"), "{error}");
+  }
+
+  #[tokio::test]
+  async fn a_missing_file_is_named() {
+    let error = State::from_path("no/such/spec.yaml".into()).await.err().unwrap().to_string();
+    assert!(error.starts_with("cannot read the OpenAPI spec no/such/spec.yaml: "), "{error}");
+  }
+
+  #[test]
+  fn a_long_parser_message_is_shortened() {
+    let content = format!("\"{}\"", "eyJvcGVuYXBpIjoiMy4xLjAi".repeat(500));
+    let error = State::parse_spec(&content, "spec.json").err().unwrap().to_string();
+    assert!(error.starts_with("spec.json is not an OpenAPI spec: invalid type: string \"eyJ"), "{error}");
+    assert!(error.contains("expected struct Openapi"), "{error}");
+    assert!(error.chars().count() < 320, "{} characters", error.chars().count());
+  }
+
+  #[test]
+  fn shorten_keeps_both_ends() {
+    assert_eq!(shorten("short", 10), "short");
+    assert_eq!(shorten("abcdefghijklmnopqrstuvwxyz", 9), "abcdef … xyz");
   }
 }
