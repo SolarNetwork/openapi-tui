@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{eyre, Result};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
 use tokio::sync::mpsc::UnboundedSender;
@@ -77,17 +77,24 @@ impl Phone {
       .iter()
       .fold(reqwest::Client::new().request(method, url), |request_builder, pane| pane.reqeust(request_builder));
 
+    let mut providers = vec![];
     if let Some(options) = state.effective_security(&self.operation_item.operation) {
-      if let Some(picked) = auth::select_satisfied_option(&options, &state.auth_values) {
-        for scheme_name in picked {
-          if let (Some(scheme), Some(value)) = (state.auth_scheme(scheme_name), state.auth_values.get(scheme_name)) {
-            request_builder = auth::apply_scheme(request_builder, scheme, value);
+      if let Some(picked) = auth::select_satisfied_option(&options, |name| state.auth_is_set(name)) {
+        for scheme in picked.into_iter().filter_map(|name| state.auth_scheme(name)) {
+          let values = scheme.kind.values_with_defaults(state.auth_values.get(&scheme.name));
+          match &scheme.kind {
+            auth::AuthKind::Provider(provider) => providers.push((provider, values)),
+            _ => request_builder = auth::apply_scheme(request_builder, scheme, &values),
           }
         }
       }
     }
 
-    Ok(request_builder.build()?)
+    let mut request = request_builder.build()?;
+    for (provider, values) in providers {
+      provider.0.apply(&mut request, &values).map_err(|e| eyre!(e))?;
+    }
+    Ok(request)
   }
 
   fn handle_commands(&self, command_args: String) -> Option<Action> {
@@ -266,14 +273,20 @@ impl Page for Phone {
       },
       Action::Dial => {
         if let Some(request_tx) = &self.request_tx {
-          request_tx.send(Request {
-            request: self.build_request(state)?,
-            operation_id: self.operation_item.operation.operation_id.clone().unwrap_or_default(),
-          })?;
+          match self.build_request(state) {
+            Ok(request) => request_tx.send(Request {
+              request,
+              operation_id: self.operation_item.operation.operation_id.clone().unwrap_or_default(),
+            })?,
+            Err(e) => actions.push(Some(Action::TimedStatusLine(format!("request not sent: {e}"), 5))),
+          }
         }
       },
       Action::Copy(ref format) => {
-        let request = self.build_request(state)?;
+        let request = match self.build_request(state) {
+          Ok(request) => request,
+          Err(e) => return Ok(Some(Action::TimedStatusLine(format!("request not copied: {e}"), 5))),
+        };
         let rendered = match format.as_str() {
           "curl" => exporters::to_curl(&request),
           "httpie" => exporters::to_httpie(&request),
@@ -340,5 +353,83 @@ impl Page for Phone {
       self.panes[3].draw(frame, outer_layout[2], state)?;
     }
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::auth::{AuthField, AuthProvider, AuthValues};
+
+  struct SigningProvider {
+    fail: bool,
+  }
+
+  impl AuthProvider for SigningProvider {
+    fn handles(&self, _name: &str, scheme: &serde_yaml::Value) -> bool {
+      scheme["scheme"].as_str() == Some("test-sig")
+    }
+
+    fn label(&self) -> String {
+      "test signature".into()
+    }
+
+    fn fields(&self) -> Vec<AuthField> {
+      vec![AuthField::secret("key", "key")]
+    }
+
+    fn apply(&self, request: &mut reqwest::Request, values: &AuthValues) -> Result<(), String> {
+      if self.fail {
+        return Err("cannot sign".into());
+      }
+      let signature = format!("{}|{}", values["key"], request.url());
+      request.headers_mut().insert("x-signature", signature.parse().map_err(|_| "bad header")?);
+      Ok(())
+    }
+  }
+
+  const SPEC: &str = r#"
+openapi: 3.1.0
+info: { title: Test, version: "1" }
+servers: [{ url: "http://localhost:9999/api" }]
+security: [{ signed: [] }]
+components:
+  securitySchemes:
+    signed: { type: http, scheme: test-sig }
+paths:
+  /nodes:
+    get:
+      operationId: nodes
+      responses: { "200": { description: OK } }
+"#;
+
+  fn build_request(provider: SigningProvider, key: Option<&str>) -> Result<reqwest::Request> {
+    let mut state = State::from_spec_str(SPEC, "spec.yaml");
+    state.register_auth_providers(&[Arc::new(provider)]);
+    if let Some(key) = key {
+      state.auth_values.insert("signed".into(), [("key".to_string(), key.to_string())].into());
+    }
+    let (request_tx, _request_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut phone = Phone::new(state.openapi_operations[0].clone(), request_tx, &state)?;
+    phone.init(&state)?;
+    phone.build_request(&state)
+  }
+
+  #[test]
+  fn a_provider_changes_the_built_request() {
+    let request = build_request(SigningProvider { fail: false }, Some("k")).unwrap();
+    assert_eq!(request.headers()["x-signature"], "k|http://localhost:9999/api/nodes");
+  }
+
+  #[test]
+  fn a_provider_without_values_is_not_used() {
+    let request = build_request(SigningProvider { fail: true }, None).unwrap();
+    assert!(request.headers().get("x-signature").is_none());
+  }
+
+  #[test]
+  fn a_provider_error_stops_the_request() {
+    let error = build_request(SigningProvider { fail: true }, Some("k")).unwrap_err();
+    assert_eq!(error.to_string(), "cannot sign");
   }
 }
