@@ -1,25 +1,8 @@
-pub mod action;
-pub mod app;
-pub mod auth;
-pub mod cli;
-pub mod components;
-pub mod config;
-pub mod exporters;
-pub mod formatters;
-pub mod pages;
-pub mod panes;
-pub mod request;
-pub mod response;
-pub mod state;
-pub mod tui;
-pub mod utils;
-
 use clap::Parser;
-use cli::Cli;
 use color_eyre::eyre::{eyre, Result};
-
-use crate::{
+use openapi_tui::{
   app::App,
+  cli::Cli,
   utils::{initialize_logging, initialize_panic_handler},
 };
 
